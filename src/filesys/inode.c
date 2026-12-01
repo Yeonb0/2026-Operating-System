@@ -6,6 +6,8 @@
 #include "filesys/filesys.h"
 #include "filesys/free-map.h"
 #include "threads/malloc.h"
+/* [4-4-1] buffer cache 섹터 읽기 · 쓰기 함수를 쓰기 위해 포함 */
+#include "filesys/buffer_cache.h"
 
 /* Identifies an inode. */
 #define INODE_MAGIC 0x494e4f44
@@ -97,7 +99,11 @@ alloc_zeroed_sector (block_sector_t *sectorp)
     return true;
   if (!free_map_allocate (1, sectorp))
     return false;
-  block_write (fs_device, *sectorp, zeros);
+  /* [4-4-1] 수정 이력
+     변경 내용 : 이 함수의 fs_device 직접 입출력 1 곳을 buffer cache 로 바꿈 (block_read → buffer_cache_read, block_write → buffer_cache_write)
+     변경 이유 : 새로 받은 섹터를 0 으로 채우는 쓰기도 cache 를 거쳐 디스크 입출력을 줄임
+     영향 범위 : alloc_zeroed_sector () 의 섹터 입출력, 인자와 나머지 동작은 그대로 */
+  buffer_cache_write (*sectorp, zeros);
   return true;
 }
 
@@ -124,17 +130,21 @@ index_to_sector (const struct inode_disk *disk_inode, size_t idx)
     {
       if (disk_inode->indirect == 0)
         return 0;
-      block_read (fs_device, disk_inode->indirect, Table);
+      /* [4-4-1] 수정 이력
+         변경 내용 : 이 함수의 fs_device 직접 입출력 3 곳을 buffer cache 로 바꿈 (block_read → buffer_cache_read, block_write → buffer_cache_write)
+         변경 이유 : 인덱스 표 읽기를 cache 에서 처리해 같은 표를 반복해 읽는 디스크 입출력을 줄임
+         영향 범위 : index_to_sector () 의 섹터 입출력, 인자와 나머지 동작은 그대로 */
+      buffer_cache_read (disk_inode->indirect, Table);
       return Table[idx];
     }
   idx -= INDIRECT_CNT;
 
   if (idx >= INDIRECT_CNT * INDIRECT_CNT || disk_inode->doubly_indirect == 0)
     return 0;
-  block_read (fs_device, disk_inode->doubly_indirect, Table);
+  buffer_cache_read (disk_inode->doubly_indirect, Table);
   if (Table[idx / INDIRECT_CNT] == 0)
     return 0;
-  block_read (fs_device, Table[idx / INDIRECT_CNT], Table);
+  buffer_cache_read (Table[idx / INDIRECT_CNT], Table);
   return Table[idx % INDIRECT_CNT];
 }
 
@@ -174,14 +184,18 @@ inode_extend (struct inode_disk *disk_inode, off_t length)
   /* [4-1-1] indirect 표 */
   if (!alloc_zeroed_sector (&disk_inode->indirect))
     return false;
-  block_read (fs_device, disk_inode->indirect, Table);
+  /* [4-4-1] 수정 이력
+     변경 내용 : 이 함수의 fs_device 직접 입출력 6 곳을 buffer cache 로 바꿈 (block_read → buffer_cache_read, block_write → buffer_cache_write)
+     변경 이유 : 인덱스 표 읽기 · 되쓰기를 cache 에서 처리해 디스크 입출력을 줄임
+     영향 범위 : inode_extend () 의 섹터 입출력, 인자와 나머지 동작은 그대로 */
+  buffer_cache_read (disk_inode->indirect, Table);
   for (i = 0; i < sectors && i < INDIRECT_CNT; i++)
     if (!alloc_zeroed_sector (&Table[i]))
       {
         ok = false;
         break;
       }
-  block_write (fs_device, disk_inode->indirect, Table);
+  buffer_cache_write (disk_inode->indirect, Table);
   if (!ok)
     return false;
   if (sectors <= INDIRECT_CNT)
@@ -191,7 +205,7 @@ inode_extend (struct inode_disk *disk_inode, off_t length)
   /* [4-1-1] doubly indirect 표와 그 하위 표 */
   if (!alloc_zeroed_sector (&disk_inode->doubly_indirect))
     return false;
-  block_read (fs_device, disk_inode->doubly_indirect, Table);
+  buffer_cache_read (disk_inode->doubly_indirect, Table);
   for (i = 0; ok && i * INDIRECT_CNT < sectors; i++)
     {
       if (!alloc_zeroed_sector (&Table[i]))
@@ -199,16 +213,16 @@ inode_extend (struct inode_disk *disk_inode, off_t length)
           ok = false;
           break;
         }
-      block_read (fs_device, Table[i], Sub);
+      buffer_cache_read (Table[i], Sub);
       for (j = 0; j < INDIRECT_CNT && i * INDIRECT_CNT + j < sectors; j++)
         if (!alloc_zeroed_sector (&Sub[j]))
           {
             ok = false;
             break;
           }
-      block_write (fs_device, Table[i], Sub);
+      buffer_cache_write (Table[i], Sub);
     }
-  block_write (fs_device, disk_inode->doubly_indirect, Table);
+  buffer_cache_write (disk_inode->doubly_indirect, Table);
   return ok;
 }
 
@@ -234,7 +248,11 @@ inode_free_blocks (struct inode_disk *disk_inode)
 
   if (disk_inode->indirect != 0)
     {
-      block_read (fs_device, disk_inode->indirect, Table);
+      /* [4-4-1] 수정 이력
+         변경 내용 : 이 함수의 fs_device 직접 입출력 3 곳을 buffer cache 로 바꿈 (block_read → buffer_cache_read, block_write → buffer_cache_write)
+         변경 이유 : 인덱스 표 읽기를 cache 에서 처리해 디스크 입출력을 줄임
+         영향 범위 : inode_free_blocks () 의 섹터 입출력, 인자와 나머지 동작은 그대로 */
+      buffer_cache_read (disk_inode->indirect, Table);
       for (i = 0; i < INDIRECT_CNT; i++)
         if (Table[i] != 0)
           free_map_release (Table[i], 1);
@@ -243,11 +261,11 @@ inode_free_blocks (struct inode_disk *disk_inode)
 
   if (disk_inode->doubly_indirect != 0)
     {
-      block_read (fs_device, disk_inode->doubly_indirect, Table);
+      buffer_cache_read (disk_inode->doubly_indirect, Table);
       for (i = 0; i < INDIRECT_CNT; i++)
         if (Table[i] != 0)
           {
-            block_read (fs_device, Table[i], Sub);
+            buffer_cache_read (Table[i], Sub);
             for (j = 0; j < INDIRECT_CNT; j++)
               if (Sub[j] != 0)
                 free_map_release (Sub[j], 1);
@@ -325,7 +343,11 @@ inode_create (block_sector_t sector, off_t length, bool is_dir)
          영향 범위 : 파일 · 디렉터리 · free map inode 생성 (filesys_create () · dir_create () · free_map_create ()) */
       if (inode_extend (disk_inode, length))
         {
-          block_write (fs_device, sector, disk_inode);
+          /* [4-4-1] 수정 이력
+             변경 내용 : 이 함수의 fs_device 직접 입출력 1 곳을 buffer cache 로 바꿈 (block_read → buffer_cache_read, block_write → buffer_cache_write)
+             변경 이유 : on-disk inode 쓰기를 cache 에 모아 두었다가 교체 · 종료 때 기록 (write-behind)
+             영향 범위 : inode_create () 의 섹터 입출력, 인자와 나머지 동작은 그대로 */
+          buffer_cache_write (sector, disk_inode);
           success = true;
         }
       else
@@ -367,7 +389,11 @@ inode_open (block_sector_t sector)
   inode->open_cnt = 1;
   inode->deny_write_cnt = 0;
   inode->removed = false;
-  block_read (fs_device, inode->sector, &inode->data);
+  /* [4-4-1] 수정 이력
+     변경 내용 : 이 함수의 fs_device 직접 입출력 1 곳을 buffer cache 로 바꿈 (block_read → buffer_cache_read, block_write → buffer_cache_write)
+     변경 이유 : on-disk inode 읽기를 cache 에서 처리해 디스크 입출력을 줄임
+     영향 범위 : inode_open () 의 섹터 입출력, 인자와 나머지 동작은 그대로 */
+  buffer_cache_read (inode->sector, &inode->data);
   return inode;
 }
 
@@ -456,7 +482,11 @@ inode_read_at (struct inode *inode, void *buffer_, off_t size, off_t offset)
       if (sector_ofs == 0 && chunk_size == BLOCK_SECTOR_SIZE)
         {
           /* Read full sector directly into caller's buffer. */
-          block_read (fs_device, sector_idx, buffer + bytes_read);
+          /* [4-4-1] 수정 이력
+             변경 내용 : 이 함수의 fs_device 직접 입출력 2 곳을 buffer cache 로 바꿈 (block_read → buffer_cache_read, block_write → buffer_cache_write)
+             변경 이유 : 데이터 섹터 읽기를 cache 에서 처리해 디스크 입출력을 줄임
+             영향 범위 : inode_read_at () 의 섹터 입출력, 인자와 나머지 동작은 그대로 */
+          buffer_cache_read (sector_idx, buffer + bytes_read);
         }
       else 
         {
@@ -468,7 +498,7 @@ inode_read_at (struct inode *inode, void *buffer_, off_t size, off_t offset)
               if (bounce == NULL)
                 break;
             }
-          block_read (fs_device, sector_idx, bounce);
+          buffer_cache_read (sector_idx, bounce);
           memcpy (buffer + bytes_read, bounce + sector_ofs, chunk_size);
         }
       
@@ -511,7 +541,11 @@ inode_write_at (struct inode *inode, const void *buffer_, off_t size,
       bool extended = inode_extend (&inode->data, offset + size);
       if (extended)
         inode->data.length = offset + size;
-      block_write (fs_device, inode->sector, &inode->data);
+      /* [4-4-1] 수정 이력
+         변경 내용 : 이 함수의 fs_device 직접 입출력 4 곳을 buffer cache 로 바꿈 (block_read → buffer_cache_read, block_write → buffer_cache_write)
+         변경 이유 : on-disk inode 갱신과 데이터 섹터 읽기 · 쓰기를 cache 에서 처리 (write-behind)
+         영향 범위 : inode_write_at () 의 섹터 입출력, 인자와 나머지 동작은 그대로 */
+      buffer_cache_write (inode->sector, &inode->data);
       if (!extended)
         return 0;
     }
@@ -535,7 +569,7 @@ inode_write_at (struct inode *inode, const void *buffer_, off_t size,
       if (sector_ofs == 0 && chunk_size == BLOCK_SECTOR_SIZE)
         {
           /* Write full sector directly to disk. */
-          block_write (fs_device, sector_idx, buffer + bytes_written);
+          buffer_cache_write (sector_idx, buffer + bytes_written);
         }
       else 
         {
@@ -551,11 +585,11 @@ inode_write_at (struct inode *inode, const void *buffer_, off_t size,
              we're writing, then we need to read in the sector
              first.  Otherwise we start with a sector of all zeros. */
           if (sector_ofs > 0 || chunk_size < sector_left) 
-            block_read (fs_device, sector_idx, bounce);
+            buffer_cache_read (sector_idx, bounce);
           else
             memset (bounce, 0, BLOCK_SECTOR_SIZE);
           memcpy (bounce + sector_ofs, buffer + bytes_written, chunk_size);
-          block_write (fs_device, sector_idx, bounce);
+          buffer_cache_write (sector_idx, bounce);
         }
 
       /* Advance. */

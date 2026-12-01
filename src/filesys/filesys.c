@@ -10,6 +10,8 @@
 #include "threads/malloc.h"
 /* [4-2-1] resolve_path () · filesys_chdir () 의 thread_current ()->Cwd 접근을 위해 포함 */
 #include "threads/thread.h"
+/* [4-4-1] buffer_cache_init () · buffer_cache_terminate () 를 위해 포함 */
+#include "filesys/buffer_cache.h"
 
 /* Partition that contains the file system. */
 struct block *fs_device;
@@ -119,6 +121,11 @@ filesys_init (bool format)
   if (fs_device == NULL)
     PANIC ("No file system device found, can't initialize file system.");
 
+  /* [4-4-1] 수정 이력
+     변경 내용 : fs_device 를 얻고 검사한 직후, inode_init () 앞에 buffer_cache_init () 호출
+     변경 이유 : 포맷과 free map 열기를 포함한 모든 inode 입출력이 cache 를 거치므로 그 전에 초기화해야 함
+     영향 범위 : 파일 시스템 초기화 */
+  buffer_cache_init ();
   inode_init ();
   free_map_init ();
 
@@ -134,6 +141,11 @@ void
 filesys_done (void) 
 {
   free_map_close ();
+  /* [4-4-1] 수정 이력
+     변경 내용 : free_map_close () 다음에 buffer_cache_terminate () 로 dirty 칸을 모두 디스크에 기록
+     변경 이유 : write-behind 로 cache 에만 있는 내용을 종료 전에 디스크에 남겨야 함 (persistence)
+     영향 범위 : shutdown_power_off () 의 filesys_done () 경로 */
+  buffer_cache_terminate ();
 }
 
 /* Creates a file named NAME with the given INITIAL_SIZE.
