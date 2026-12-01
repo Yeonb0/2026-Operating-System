@@ -10,14 +10,48 @@
 /* Identifies an inode. */
 #define INODE_MAGIC 0x494e4f44
 
+/* [4-1-1] 신규 상수 DIRECT_CNT
+   목적 : on-disk inode 안에 직접 담는 데이터 섹터 번호 칸 수
+   입력 : 없음
+   출력 : 123
+   참고 : 조교 슬라이드 8 · 10 - 11, Pintos manual 5.3.2
+   주의 : Direct 123 칸 + indirect · doubly_indirect · length · magic · unused 각 1 칸 = 128 워드 = 512 바이트가 되도록 맞춘 값 */
+#define DIRECT_CNT 123
+
+/* [4-1-1] 신규 상수 INDIRECT_CNT
+   목적 : 인덱스 블록 (indirect 표) 하나에 들어가는 섹터 번호 칸 수
+   입력 : 없음
+   출력 : BLOCK_SECTOR_SIZE / sizeof (block_sector_t) = 128
+   참고 : 조교 슬라이드 8 · 10 - 11, Pintos manual 5.3.2
+   주의 : 표 하나가 정확히 한 섹터 크기이므로 지역 배열로 잡으면 512 바이트 */
+#define INDIRECT_CNT (BLOCK_SECTOR_SIZE / sizeof (block_sector_t))
+
+/* [4-1-1] 신규 상수 MAX_SECTORS
+   목적 : inode 하나가 가리킬 수 있는 데이터 섹터 최대 개수
+   입력 : 없음
+   출력 : 123 + 128 + 128 * 128 = 16635 섹터 (약 8.1MB, 8MB 파일 시스템 크기 이상)
+   참고 : 조교 슬라이드 8 · 10 - 11, Pintos manual 5.3.2
+   주의 : 이 값을 넘는 길이로는 inode_extend () 가 아무것도 하지 않고 false 를 돌려줌 */
+#define MAX_SECTORS (DIRECT_CNT + INDIRECT_CNT + INDIRECT_CNT * INDIRECT_CNT)
+
 /* On-disk inode.
    Must be exactly BLOCK_SECTOR_SIZE bytes long. */
+/* [4-1-1] 수정 이력
+   변경 내용 : 연속 할당용 start 필드와 unused[125] 를 없애고
+               Direct[DIRECT_CNT] · indirect · doubly_indirect 인덱스 필드와 unused[1] 로 바꿈
+   변경 이유 : 연속 할당은 외부 단편화가 생기고 파일을 키울 수 없으므로 인덱스 inode 구조로 바꿈
+               섹터 번호 0 은 미할당 표시로 씀 (섹터 0 은 free map inode 라 free_map_init () 에서 미리 표시되어
+               free_map_allocate () 가 돌려줄 수 없음)
+   영향 범위 : inode_disk 를 읽고 쓰는 inode.c 의 모든 함수, 디스크 형식 (기존 디스크 이미지와 호환되지 않음)
+               전체 크기는 그대로 512 바이트라 inode_create () 의 원본 ASSERT 는 그대로 통과 */
 struct inode_disk
   {
-    block_sector_t start;               /* First data sector. */
+    block_sector_t Direct[DIRECT_CNT];  /* [4-1-1] 직접 데이터 섹터 번호, 0 이면 미할당 */
+    block_sector_t indirect;            /* [4-1-1] indirect 표 블록 섹터 번호, 0 이면 미할당 */
+    block_sector_t doubly_indirect;     /* [4-1-1] doubly indirect 표 블록 섹터 번호, 0 이면 미할당 */
     off_t length;                       /* File size in bytes. */
     unsigned magic;                     /* Magic number. */
-    uint32_t unused[125];               /* Not used. */
+    uint32_t unused[1];                 /* [4-1-1] 지금은 쓰지 않음, Prj4-2 에서 디렉터리 표시로 쓸 자리 */
   };
 
 /* Returns the number of sectors to allocate for an inode SIZE
@@ -39,6 +73,184 @@ struct inode
     struct inode_disk data;             /* Inode content. */
   };
 
+/* [4-1-1] 신규 함수 alloc_zeroed_sector ()
+   목적 : 아직 할당되지 않은 칸에 섹터 하나를 할당하고 0 으로 채움
+   입력 : sectorp - 섹터 번호 칸을 가리키는 포인터 (0 이면 미할당)
+   출력 : *sectorp 가 이미 0 이 아니면 그대로 true
+          0 이면 새 섹터를 받아 0 블록을 쓰고 그 번호를 *sectorp 에 넣은 뒤 true
+          할당에 실패하면 *sectorp 를 0 으로 두고 false
+   참고 : 조교 슬라이드 8 · 10 - 11, Pintos manual 5.3.2
+   주의 : 0 블록은 static 배열이라 스택을 쓰지 않음
+          free_map_allocate () 는 실패하면 *sectorp 를 건드리지 않으므로 칸은 0 으로 남음 */
+static bool
+alloc_zeroed_sector (block_sector_t *sectorp)
+{
+  static char zeros[BLOCK_SECTOR_SIZE];
+
+  if (*sectorp != 0)
+    return true;
+  if (!free_map_allocate (1, sectorp))
+    return false;
+  block_write (fs_device, *sectorp, zeros);
+  return true;
+}
+
+/* [4-1-1] 신규 함수 index_to_sector ()
+   목적 : 파일의 idx 번째 데이터 섹터가 디스크의 몇 번 섹터인지 찾음
+   입력 : disk_inode - 찾을 inode 의 on-disk 내용
+          idx - 파일 안의 데이터 섹터 순번 (0 부터)
+   출력 : 데이터 섹터 번호
+          idx < DIRECT_CNT 는 Direct, 다음 INDIRECT_CNT 개는 indirect 표,
+          그다음은 doubly indirect 의 (idx' / 128) 번째 표의 (idx' % 128) 번째 칸
+          중간 표 블록이 0 이거나 idx >= MAX_SECTORS 면 0
+   참고 : 조교 슬라이드 8 · 10 - 11, Pintos manual 5.3.2
+   주의 : 표는 block_read 로 읽음, 지역 배열은 512 바이트 표 하나 */
+static block_sector_t
+index_to_sector (const struct inode_disk *disk_inode, size_t idx)
+{
+  block_sector_t Table[INDIRECT_CNT];
+
+  if (idx < DIRECT_CNT)
+    return disk_inode->Direct[idx];
+  idx -= DIRECT_CNT;
+
+  if (idx < INDIRECT_CNT)
+    {
+      if (disk_inode->indirect == 0)
+        return 0;
+      block_read (fs_device, disk_inode->indirect, Table);
+      return Table[idx];
+    }
+  idx -= INDIRECT_CNT;
+
+  if (idx >= INDIRECT_CNT * INDIRECT_CNT || disk_inode->doubly_indirect == 0)
+    return 0;
+  block_read (fs_device, disk_inode->doubly_indirect, Table);
+  if (Table[idx / INDIRECT_CNT] == 0)
+    return 0;
+  block_read (fs_device, Table[idx / INDIRECT_CNT], Table);
+  return Table[idx % INDIRECT_CNT];
+}
+
+/* [4-1-1] 신규 함수 inode_extend ()
+   목적 : 데이터 섹터 0 .. bytes_to_sectors (length) - 1 이 모두 할당되게 함
+   입력 : disk_inode - 늘릴 inode 의 on-disk 내용 (Direct · indirect · doubly_indirect 칸이 바뀜)
+          length - 목표 길이 (바이트)
+   출력 : 모두 할당되면 true
+          bytes_to_sectors (length) > MAX_SECTORS 면 아무것도 하지 않고 false
+          할당이 중간에 실패하면 false (그때까지 받은 섹터는 표에 기록된 채로 남김)
+   참고 : 조교 슬라이드 8 · 10 - 11, Pintos manual 5.3.2
+   주의 : 이미 있는 칸 (0 이 아닌 칸) 은 건드리지 않고 빈 칸만 alloc_zeroed_sector () 로 채움
+          칸을 채운 표는 block_write 로 되씀
+          disk_inode->length 는 바꾸지 않음 (호출한 쪽이 성공했을 때 바꿈)
+          실패 시 남은 섹터 해제는 inode_free_blocks () 가 맡음
+          지역 배열은 512 바이트 표 두 개 (1KB), alloc_zeroed_sector () 의 0 블록은 static 이라 스택에 쌓이지 않음 */
+static bool
+inode_extend (struct inode_disk *disk_inode, off_t length)
+{
+  block_sector_t Table[INDIRECT_CNT];
+  block_sector_t Sub[INDIRECT_CNT];
+  size_t sectors = bytes_to_sectors (length);
+  size_t i, j;
+  bool ok = true;
+
+  if (sectors > MAX_SECTORS)
+    return false;
+
+  /* [4-1-1] Direct 칸 */
+  for (i = 0; i < sectors && i < DIRECT_CNT; i++)
+    if (!alloc_zeroed_sector (&disk_inode->Direct[i]))
+      return false;
+  if (sectors <= DIRECT_CNT)
+    return true;
+  sectors -= DIRECT_CNT;
+
+  /* [4-1-1] indirect 표 */
+  if (!alloc_zeroed_sector (&disk_inode->indirect))
+    return false;
+  block_read (fs_device, disk_inode->indirect, Table);
+  for (i = 0; i < sectors && i < INDIRECT_CNT; i++)
+    if (!alloc_zeroed_sector (&Table[i]))
+      {
+        ok = false;
+        break;
+      }
+  block_write (fs_device, disk_inode->indirect, Table);
+  if (!ok)
+    return false;
+  if (sectors <= INDIRECT_CNT)
+    return true;
+  sectors -= INDIRECT_CNT;
+
+  /* [4-1-1] doubly indirect 표와 그 하위 표 */
+  if (!alloc_zeroed_sector (&disk_inode->doubly_indirect))
+    return false;
+  block_read (fs_device, disk_inode->doubly_indirect, Table);
+  for (i = 0; ok && i * INDIRECT_CNT < sectors; i++)
+    {
+      if (!alloc_zeroed_sector (&Table[i]))
+        {
+          ok = false;
+          break;
+        }
+      block_read (fs_device, Table[i], Sub);
+      for (j = 0; j < INDIRECT_CNT && i * INDIRECT_CNT + j < sectors; j++)
+        if (!alloc_zeroed_sector (&Sub[j]))
+          {
+            ok = false;
+            break;
+          }
+      block_write (fs_device, Table[i], Sub);
+    }
+  block_write (fs_device, disk_inode->doubly_indirect, Table);
+  return ok;
+}
+
+/* [4-1-1] 신규 함수 inode_free_blocks ()
+   목적 : inode 가 가진 데이터 섹터와 인덱스 표 블록을 모두 free map 에 돌려줌
+   입력 : disk_inode - 해제할 inode 의 on-disk 내용
+   출력 : 없음
+   참고 : 조교 슬라이드 8 · 10 - 11, Pintos manual 5.3.2
+   주의 : length 가 아니라 표의 0 이 아닌 칸을 기준으로 해제함
+          (inode_extend () 가 실패해 길이 밖에 남긴 섹터도 해제되도록)
+          inode 섹터 자체는 해제하지 않음 (inode_close () 가 따로 해제)
+          지역 배열은 512 바이트 표 두 개 (1KB) */
+static void
+inode_free_blocks (struct inode_disk *disk_inode)
+{
+  block_sector_t Table[INDIRECT_CNT];
+  block_sector_t Sub[INDIRECT_CNT];
+  size_t i, j;
+
+  for (i = 0; i < DIRECT_CNT; i++)
+    if (disk_inode->Direct[i] != 0)
+      free_map_release (disk_inode->Direct[i], 1);
+
+  if (disk_inode->indirect != 0)
+    {
+      block_read (fs_device, disk_inode->indirect, Table);
+      for (i = 0; i < INDIRECT_CNT; i++)
+        if (Table[i] != 0)
+          free_map_release (Table[i], 1);
+      free_map_release (disk_inode->indirect, 1);
+    }
+
+  if (disk_inode->doubly_indirect != 0)
+    {
+      block_read (fs_device, disk_inode->doubly_indirect, Table);
+      for (i = 0; i < INDIRECT_CNT; i++)
+        if (Table[i] != 0)
+          {
+            block_read (fs_device, Table[i], Sub);
+            for (j = 0; j < INDIRECT_CNT; j++)
+              if (Sub[j] != 0)
+                free_map_release (Sub[j], 1);
+            free_map_release (Table[i], 1);
+          }
+      free_map_release (disk_inode->doubly_indirect, 1);
+    }
+}
+
 /* Returns the block device sector that contains byte offset POS
    within INODE.
    Returns -1 if INODE does not contain data for a byte at offset
@@ -47,8 +259,12 @@ static block_sector_t
 byte_to_sector (const struct inode *inode, off_t pos) 
 {
   ASSERT (inode != NULL);
+  /* [4-1-1] 수정 이력
+     변경 내용 : data.start 기준 계산을 index_to_sector () 호출로 바꿈
+     변경 이유 : 연속 할당이 아니라 인덱스 inode 구조가 되었으므로 표를 따라가야 함
+     영향 범위 : inode_read_at () · inode_write_at () 의 섹터 계산 */
   if (pos < inode->data.length)
-    return inode->data.start + pos / BLOCK_SECTOR_SIZE;
+    return index_to_sector (&inode->data, pos / BLOCK_SECTOR_SIZE);
   else
     return -1;
 }
@@ -84,22 +300,21 @@ inode_create (block_sector_t sector, off_t length)
   disk_inode = calloc (1, sizeof *disk_inode);
   if (disk_inode != NULL)
     {
-      size_t sectors = bytes_to_sectors (length);
       disk_inode->length = length;
       disk_inode->magic = INODE_MAGIC;
-      if (free_map_allocate (sectors, &disk_inode->start)) 
+      /* [4-1-1] 수정 이력
+         변경 내용 : free_map_allocate () 연속 할당과 0 블록 쓰기 루프를 inode_extend () 호출로 바꿈
+                     실패하면 inode_free_blocks () 로 그때까지 받은 섹터를 되돌림
+         변경 이유 : 인덱스 inode 구조에서는 섹터를 한 개씩 할당하고 표에 기록해야 함
+                     0 채우기는 alloc_zeroed_sector () 가 맡음
+         영향 범위 : 파일 · 디렉터리 · free map inode 생성 (filesys_create () · dir_create () · free_map_create ()) */
+      if (inode_extend (disk_inode, length))
         {
           block_write (fs_device, sector, disk_inode);
-          if (sectors > 0) 
-            {
-              static char zeros[BLOCK_SECTOR_SIZE];
-              size_t i;
-              
-              for (i = 0; i < sectors; i++) 
-                block_write (fs_device, disk_inode->start + i, zeros);
-            }
-          success = true; 
-        } 
+          success = true;
+        }
+      else
+        inode_free_blocks (disk_inode);
       free (disk_inode);
     }
   return success;
@@ -177,8 +392,11 @@ inode_close (struct inode *inode)
       if (inode->removed) 
         {
           free_map_release (inode->sector, 1);
-          free_map_release (inode->data.start,
-                            bytes_to_sectors (inode->data.length)); 
+          /* [4-1-1] 수정 이력
+             변경 내용 : data.start 부터 연속 구간을 해제하던 두 줄을 inode_free_blocks () 호출로 바꿈
+             변경 이유 : 데이터 섹터가 흩어져 있고 인덱스 표 블록도 함께 해제해야 함
+             영향 범위 : 삭제된 파일 · 디렉터리의 마지막 close */
+          inode_free_blocks (&inode->data);
         }
 
       free (inode); 
@@ -264,6 +482,24 @@ inode_write_at (struct inode *inode, const void *buffer_, off_t size,
 
   if (inode->deny_write_cnt)
     return 0;
+
+  /* [4-1-1] 수정 이력
+     변경 내용 : 위 원본 주석의 growth 가 이제 구현됨
+                 offset + size 가 현재 길이를 넘으면 inode_extend () 로 섹터를 먼저 할당하고
+                 성공하면 length 를 offset + size 로 늘림
+                 성공 · 실패와 상관없이 on-disk inode 를 block_write 로 갱신하고, 실패했으면 0 을 반환
+     변경 이유 : EOF 너머 쓰기와 seek 뒤 쓰기 (sparse) 로 파일이 커져야 함 (file growth)
+                 실패해도 표에 기록된 섹터가 디스크 inode 에 남아야 나중에 inode_free_blocks () 가 해제할 수 있음
+     영향 범위 : write 시스템 콜, 디렉터리 엔트리 추가, 아래 원본 루프는 그대로이며 늘어난 길이까지 끝까지 씀 */
+  if (offset + size > inode_length (inode))
+    {
+      bool extended = inode_extend (&inode->data, offset + size);
+      if (extended)
+        inode->data.length = offset + size;
+      block_write (fs_device, inode->sector, &inode->data);
+      if (!extended)
+        return 0;
+    }
 
   while (size > 0) 
     {
