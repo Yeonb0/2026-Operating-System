@@ -51,7 +51,13 @@ struct inode_disk
     block_sector_t doubly_indirect;     /* [4-1-1] doubly indirect 표 블록 섹터 번호, 0 이면 미할당 */
     off_t length;                       /* File size in bytes. */
     unsigned magic;                     /* Magic number. */
-    uint32_t unused[1];                 /* [4-1-1] 지금은 쓰지 않음, Prj4-2 에서 디렉터리 표시로 쓸 자리 */
+    /* [4-2-1] 신규 필드 is_dir
+       목적 : 이 inode 가 디렉터리인지 일반 파일인지 디스크에 기록
+       입력 : inode_create () 의 is_dir 인자
+       출력 : 0 = 파일, 1 = 디렉터리
+       참고 : 조교 슬라이드 6 · 12 - 13, Pintos manual 5.3.3
+       주의 : [4-1-1] 에서 남겨 둔 unused[1] 자리를 그대로 쓰므로 inode_disk 크기는 512 바이트 그대로 */
+    uint32_t is_dir;
   };
 
 /* Returns the number of sectors to allocate for an inode SIZE
@@ -285,8 +291,12 @@ inode_init (void)
    device.
    Returns true if successful.
    Returns false if memory or disk allocation fails. */
+/* [4-2-1] 수정 이력
+   변경 내용 : 매개변수 is_dir 를 추가하고 disk_inode->is_dir 에 기록
+   변경 이유 : 디렉터리와 파일을 디스크 inode 에서 구별해야 함
+   영향 범위 : inode.h 선언, 호출하는 dir_create () (true) · filesys_create () · free_map_create () (false) */
 bool
-inode_create (block_sector_t sector, off_t length)
+inode_create (block_sector_t sector, off_t length, bool is_dir)
 {
   struct inode_disk *disk_inode = NULL;
   bool success = false;
@@ -302,6 +312,11 @@ inode_create (block_sector_t sector, off_t length)
     {
       disk_inode->length = length;
       disk_inode->magic = INODE_MAGIC;
+      /* [4-2-1] 수정 이력
+         변경 내용 : is_dir 인자를 disk_inode->is_dir 에 0 또는 1 로 기록
+         변경 이유 : 디렉터리 여부를 디스크에 남겨 inode_is_dir () 가 읽게 함
+         영향 범위 : 새로 만드는 모든 inode */
+      disk_inode->is_dir = is_dir ? 1 : 0;
       /* [4-1-1] 수정 이력
          변경 내용 : free_map_allocate () 연속 할당과 0 블록 쓰기 루프를 inode_extend () 호출로 바꿈
                      실패하면 inode_free_blocks () 로 그때까지 받은 섹터를 되돌림
@@ -578,4 +593,29 @@ off_t
 inode_length (const struct inode *inode)
 {
   return inode->data.length;
+}
+
+/* [4-2-1] 신규 함수 inode_is_dir ()
+   목적 : inode 가 디렉터리인지 알려 줌
+   입력 : inode - 확인할 inode
+   출력 : data.is_dir 가 0 이 아니면 true, 아니면 false
+   참고 : 조교 슬라이드 6 · 12 - 13, Pintos manual 5.3.3
+   주의 : 메모리에 있는 data 만 읽으므로 디스크 접근 없음 */
+bool
+inode_is_dir (const struct inode *inode)
+{
+  return inode->data.is_dir != 0;
+}
+
+/* [4-2-1] 신규 함수 inode_open_cnt ()
+   목적 : inode 를 연 횟수를 알려 줌
+   입력 : inode - 확인할 inode
+   출력 : open_cnt
+   참고 : 조교 슬라이드 6 · 12 - 13, Pintos manual 5.3.3
+   주의 : dir_remove () 가 열려 있거나 cwd 인 디렉터리의 삭제를 막는 데 씀
+          dir_remove () 자신이 연 1 회도 포함된 값 */
+int
+inode_open_cnt (const struct inode *inode)
+{
+  return inode->open_cnt;
 }

@@ -26,7 +26,11 @@ struct dir_entry
 bool
 dir_create (block_sector_t sector, size_t entry_cnt)
 {
-  return inode_create (sector, entry_cnt * sizeof (struct dir_entry));
+  /* [4-2-1] 수정 이력
+     변경 내용 : inode_create () 에 is_dir = true 를 넘김
+     변경 이유 : 디렉터리 inode 임을 디스크에 기록하기 위해
+     영향 범위 : 루트 디렉터리 (do_format ()) 와 mkdir 로 만드는 디렉터리 */
+  return inode_create (sector, entry_cnt * sizeof (struct dir_entry), true);
 }
 
 /* Opens and returns the directory for the given INODE, of which
@@ -178,6 +182,25 @@ dir_add (struct dir *dir, const char *name, block_sector_t inode_sector)
   return success;
 }
 
+/* [4-2-1] 신규 함수 dir_is_empty ()
+   목적 : 디렉터리에 "." · ".." 밖의 항목이 있는지 확인
+   입력 : inode - 확인할 디렉터리 inode
+   출력 : in_use 이고 "." · ".." 가 아닌 항목이 없으면 true, 있으면 false
+   참고 : 조교 슬라이드 6 · 12 - 13, Pintos manual 5.3.3
+   주의 : inode_read_at () 으로 항목을 하나씩 읽음, 지역 변수는 dir_entry 하나 */
+static bool
+dir_is_empty (struct inode *inode)
+{
+  struct dir_entry e;
+  off_t ofs;
+
+  for (ofs = 0; inode_read_at (inode, &e, sizeof e, ofs) == sizeof e;
+       ofs += sizeof e)
+    if (e.in_use && strcmp (e.name, ".") && strcmp (e.name, ".."))
+      return false;
+  return true;
+}
+
 /* Removes any entry for NAME in DIR.
    Returns true if successful, false on failure,
    which occurs only if there is no file with the given NAME. */
@@ -199,6 +222,15 @@ dir_remove (struct dir *dir, const char *name)
   /* Open inode. */
   inode = inode_open (e.inode_sector);
   if (inode == NULL)
+    goto done;
+
+  /* [4-2-1] 수정 이력
+     변경 내용 : 대상이 디렉터리면 다른 곳에서 열려 있거나 (cwd 포함) 비어 있지 않을 때 실패
+     변경 이유 : 열린 디렉터리 · cwd 와 비어 있지 않은 디렉터리의 삭제를 막음 (dir-rm-cwd · dir-rm-parent)
+     영향 범위 : 디렉터리 삭제만, 파일 삭제 동작은 그대로
+     주의 : open_cnt 에는 바로 위에서 연 1 회가 포함되므로 1 보다 크면 다른 곳에서 열린 것 */
+  if (inode_is_dir (inode)
+      && (inode_open_cnt (inode) > 1 || !dir_is_empty (inode)))
     goto done;
 
   /* Erase directory entry. */
@@ -226,11 +258,39 @@ dir_readdir (struct dir *dir, char name[NAME_MAX + 1])
   while (inode_read_at (dir->inode, &e, sizeof e, dir->pos) == sizeof e) 
     {
       dir->pos += sizeof e;
-      if (e.in_use)
+      /* [4-2-1] 수정 이력
+         변경 내용 : "." · ".." 항목은 건너뛰고 계속 읽음
+         변경 이유 : readdir 시스템 콜은 "." 와 ".." 를 돌려주면 안 됨 (manual 5.3.3)
+         영향 범위 : readdir 시스템 콜, 그 밖의 호출부 없음 */
+      if (e.in_use && strcmp (e.name, ".") && strcmp (e.name, ".."))
         {
           strlcpy (name, e.name, NAME_MAX + 1);
           return true;
         } 
     }
   return false;
+}
+
+/* [4-2-1] 신규 함수 dir_seek ()
+   목적 : 디렉터리의 다음 readdir 위치를 설정
+   입력 : dir - 대상 디렉터리, pos - 바이트 위치
+   출력 : 없음 (dir->pos 가 pos 가 됨)
+   참고 : 조교 슬라이드 6 · 12 - 13, Pintos manual 5.3.3
+   주의 : readdir 시스템 콜이 fd 의 file 위치를 dir 위치로 옮길 때 씀 */
+void
+dir_seek (struct dir *dir, off_t pos)
+{
+  dir->pos = pos;
+}
+
+/* [4-2-1] 신규 함수 dir_tell ()
+   목적 : 디렉터리의 현재 readdir 위치를 알려 줌
+   입력 : dir - 대상 디렉터리
+   출력 : dir->pos
+   참고 : 조교 슬라이드 6 · 12 - 13, Pintos manual 5.3.3
+   주의 : readdir 시스템 콜이 읽은 뒤 위치를 fd 의 file 위치로 되돌릴 때 씀 */
+off_t
+dir_tell (struct dir *dir)
+{
+  return dir->pos;
 }

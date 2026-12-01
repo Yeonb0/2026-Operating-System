@@ -218,6 +218,15 @@ struct thread
               적재에 실패한 경우 load () 안에서 닫고 이 필드는 NULL 로 남긴다 */
     struct file *Exec_file;             /* Executable file, write denied */
 
+    /* [4-2-1] 신규 필드 Cwd
+       목적 : 프로세스의 현재 작업 디렉터리, 상대 경로 해석의 시작점
+       입력 : start_process () 에서 부모 Cwd 를 dir_reopen 으로 물려받고 chdir 로 바뀜
+       출력 : filesys.c 의 resolve_path () · filesys_chdir () 가 읽음
+       참고 : 조교 슬라이드 6 · 12 - 13, Pintos manual 5.3.3
+       주의 : NULL 이면 루트, init_thread () 의 memset 으로 NULL 에서 시작
+              process_exit () 에서 Filesys_lock 안에서 닫고 NULL 로 되돌림 */
+    struct dir *Cwd;                    /* Current working directory */
+
     /* [3-1-2] Supplemental Page Table : 프로세스별 SPT 필드
        변경 내용 : VM 빌드에서 struct thread 에 hash Spt 를 추가한다
        변경 이유 : 페이지마다 출처와 속성을 기록하는 보조 페이지 테이블을

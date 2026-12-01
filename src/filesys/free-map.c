@@ -73,7 +73,11 @@ void
 free_map_create (void) 
 {
   /* Create inode. */
-  if (!inode_create (FREE_MAP_SECTOR, bitmap_file_size (free_map)))
+  /* [4-2-1] 수정 이력
+     변경 내용 : inode_create () 에 is_dir = false 를 넘김
+     변경 이유 : inode_create () 에 is_dir 매개변수가 추가됨, free map 은 일반 파일
+     영향 범위 : free map inode 생성 (do_format ()) */
+  if (!inode_create (FREE_MAP_SECTOR, bitmap_file_size (free_map), false))
     PANIC ("free map creation failed");
 
   /* Write bitmap to file. */

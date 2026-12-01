@@ -67,6 +67,10 @@
           이 헤더의 함수들로 다룬다
    주의 : struct file 의 내부는 filesys/file.c 에만 있고 여기서는 다루지 않는다 */
 #include "filesys/file.h"
+/* [4-2-1] readdir · isdir · inumber · write 의 inode_is_dir () · inode_get_inumber () · inode_reopen () 을 위해 포함 */
+#include "filesys/inode.h"
+/* [4-2-1] readdir 의 dir_open () · dir_seek () · dir_readdir () · dir_tell () · dir_close () 와 NAME_MAX 를 위해 포함 */
+#include "filesys/directory.h"
 
 static void syscall_handler (struct intr_frame *);
 
@@ -316,6 +320,13 @@ write (int fd, const void *buffer, unsigned size)
 
   File = get_file (fd);
   if (File == NULL)
+    return -1;
+
+  /* [4-2-1] 수정 이력
+     변경 내용 : fd 가 디렉터리면 Filesys_lock 을 잡기 전에 -1 을 반환
+     변경 이유 : 디렉터리에 write 하면 실패해야 함 (dir-open, manual 5.3.3)
+     영향 범위 : 디렉터리 fd 의 write 만, 일반 파일과 콘솔 출력은 그대로 */
+  if (inode_is_dir (file_get_inode (File)))
     return -1;
 
   /* [1-2-7] 수정 : 파일 쓰기를 락으로 보호
@@ -758,6 +769,123 @@ tell (int fd)
   return position;
 }
 
+/* [4-2-1] 신규 함수 chdir ()
+   목적 : chdir 시스템 콜, 프로세스의 현재 작업 디렉터리를 바꿈
+   입력 : dir - 새 작업 디렉터리 경로, 사용자 영역 문자열
+   출력 : 성공하면 true, 실패하면 false
+   참고 : 조교 슬라이드 6 · 12 - 13, Pintos manual 5.3.3
+   주의 : check_string () 은 lock 을 잡기 전에 부름 */
+bool
+chdir (const char *dir)
+{
+  bool success;
+
+  check_string (dir);
+
+  lock_acquire (&Filesys_lock);
+  success = filesys_chdir (dir);
+  lock_release (&Filesys_lock);
+
+  return success;
+}
+
+/* [4-2-1] 신규 함수 mkdir ()
+   목적 : mkdir 시스템 콜, 새 디렉터리를 만듦
+   입력 : dir - 만들 디렉터리 경로, 사용자 영역 문자열
+   출력 : 성공하면 true, 이미 있거나 경로가 잘못되었거나 할당이 실패하면 false
+   참고 : 조교 슬라이드 6 · 12 - 13, Pintos manual 5.3.3
+   주의 : check_string () 은 lock 을 잡기 전에 부름 */
+bool
+mkdir (const char *dir)
+{
+  bool success;
+
+  check_string (dir);
+
+  lock_acquire (&Filesys_lock);
+  success = filesys_mkdir (dir);
+  lock_release (&Filesys_lock);
+
+  return success;
+}
+
+/* [4-2-1] 신규 함수 readdir ()
+   목적 : readdir 시스템 콜, 디렉터리 fd 에서 다음 항목 이름 하나를 읽음
+   입력 : fd - 디렉터리를 연 파일 디스크립터
+          name - 이름을 받을 사용자 버퍼 (NAME_MAX + 1 바이트)
+   출력 : 항목을 읽으면 true, 더 없거나 fd 가 잘못되었거나 디렉터리가 아니면 false
+   참고 : 조교 슬라이드 6 · 12 - 13, Pintos manual 5.3.3
+   주의 : 사용자 쪽 READDIR_MAX_LEN 과 커널 NAME_MAX 는 모두 14, lib/user/syscall.h 는 커널에 포함하지 않음 ([1-1-8])
+          버퍼 검사는 read () 와 같은 방식으로 lock 을 잡기 전에 함
+          읽기 위치는 fd 의 file 위치에 두고, 읽을 때마다 임시 dir 로 옮겼다가 되돌림
+          "." · ".." 는 dir_readdir () 가 건너뜀 */
+bool
+readdir (int fd, char *name)
+{
+  struct file *File;
+  struct inode *inode;
+  struct dir *dir;
+  bool success = false;
+
+#ifdef VM
+  check_writable (name, NAME_MAX + 1);
+#else
+  check_address (name, NAME_MAX + 1);
+#endif
+
+  File = get_file (fd);
+  if (File == NULL)
+    return false;
+  inode = file_get_inode (File);
+  if (!inode_is_dir (inode))
+    return false;
+
+  lock_acquire (&Filesys_lock);
+  dir = dir_open (inode_reopen (inode));
+  if (dir != NULL)
+    {
+      dir_seek (dir, file_tell (File));
+      success = dir_readdir (dir, name);
+      file_seek (File, dir_tell (dir));
+      dir_close (dir);
+    }
+  lock_release (&Filesys_lock);
+
+  return success;
+}
+
+/* [4-2-1] 신규 함수 isdir ()
+   목적 : isdir 시스템 콜, fd 가 디렉터리인지 알려 줌
+   입력 : fd - 파일 디스크립터
+   출력 : 디렉터리면 true, 파일이거나 fd 가 잘못되었으면 false
+   참고 : 조교 슬라이드 6 · 12 - 13, Pintos manual 5.3.3
+   주의 : 메모리의 inode 필드만 읽음 */
+bool
+isdir (int fd)
+{
+  struct file *File = get_file (fd);
+
+  if (File == NULL)
+    return false;
+  return inode_is_dir (file_get_inode (File));
+}
+
+/* [4-2-1] 신규 함수 inumber ()
+   목적 : inumber 시스템 콜, fd 가 가리키는 inode 의 번호 (inode 섹터) 를 알려 줌
+   입력 : fd - 파일 디스크립터
+   출력 : inode 번호, fd 가 잘못되었으면 -1
+   참고 : 조교 슬라이드 6 · 12 - 13, Pintos manual 5.3.3
+   주의 : 메모리의 inode 필드만 읽음 */
+int
+inumber (int fd)
+{
+  struct file *File = get_file (fd);
+
+  if (File == NULL)
+    return -1;
+  return inode_get_inumber (file_get_inode (File));
+}
+
 /* [3-4-1] mmap 시스템 콜 : 파일을 메모리에 매핑
    목적 : fd 의 파일을 addr 부터 페이지 단위로 지연 적재되도록 매핑한다
    입력 : fd   - 매핑할 파일 디스크립터
@@ -1037,6 +1165,35 @@ syscall_handler (struct intr_frame *f)
       munmap (Arg[0]);
       break;
 #endif
+
+    /* [4-2-1] 수정 이력
+       변경 내용 : SYS_CHDIR · SYS_MKDIR · SYS_READDIR · SYS_ISDIR · SYS_INUMBER case 를 default 앞에 추가하고 반환값을 f->eax 에 담음
+       변경 이유 : 디렉터리 시스템 콜을 처리하기 위해 (manual 5.3.3), 지금까지는 default 로 떨어져 exit (-1)
+       영향 범위 : 다섯 시스템 콜 번호만, 인자 개수는 1 · 1 · 2 · 1 · 1 */
+    case SYS_CHDIR:
+      get_argument (f->esp, Arg, 1);
+      f->eax = chdir ((const char *) Arg[0]);
+      break;
+
+    case SYS_MKDIR:
+      get_argument (f->esp, Arg, 1);
+      f->eax = mkdir ((const char *) Arg[0]);
+      break;
+
+    case SYS_READDIR:
+      get_argument (f->esp, Arg, 2);
+      f->eax = readdir (Arg[0], (char *) Arg[1]);
+      break;
+
+    case SYS_ISDIR:
+      get_argument (f->esp, Arg, 1);
+      f->eax = isdir (Arg[0]);
+      break;
+
+    case SYS_INUMBER:
+      get_argument (f->esp, Arg, 1);
+      f->eax = inumber (Arg[0]);
+      break;
 
     default:
       /* 아직 지원하지 않는 시스템 콜 번호는 잘못된 요청으로 본다 */

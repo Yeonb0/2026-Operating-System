@@ -186,6 +186,19 @@ start_process (void *file_name_)
             multi-oom 처럼 메모리를 고갈시키는 테스트에서 실제로 발생할 수 있다 */
   thread_current ()->Fd_table = palloc_get_page (PAL_ZERO);
 
+  /* [4-2-1] 수정 이력
+     변경 내용 : load () 를 부르기 전에 Filesys_lock 안에서 부모의 Cwd 를 dir_reopen 으로 물려받음
+     변경 이유 : 자식 프로세스는 부모의 현재 작업 디렉터리에서 시작해야 함 (manual 5.3.3)
+     영향 범위 : 모든 사용자 프로세스 시작, 부모 Cwd 가 NULL (루트) 이면 자식도 NULL
+     주의 : 부모는 process_execute () 에서 Load_sema 를 기다리는 중이라 살아 있음
+            Parent 가 NULL 인 경우를 함께 걸러 냄
+            dir_reopen () 이 실패하면 Cwd 는 NULL (루트) 로 남음 */
+  lock_acquire (&Filesys_lock);
+  if (thread_current ()->Parent != NULL
+      && thread_current ()->Parent->Cwd != NULL)
+    thread_current ()->Cwd = dir_reopen (thread_current ()->Parent->Cwd);
+  lock_release (&Filesys_lock);
+
   /* Initialize interrupt frame and load executable. */
   memset (&if_, 0, sizeof if_);
   if_.gs = if_.fs = if_.es = if_.ds = if_.ss = SEL_UDSEG;
@@ -350,6 +363,18 @@ process_exit (void)
       lock_release (&Filesys_lock);
 
       cur->Exec_file = NULL;
+    }
+
+  /* [4-2-1] 수정 이력
+     변경 내용 : Exec_file 정리 다음에 Cwd 가 NULL 이 아니면 Filesys_lock 안에서 dir_close 하고 NULL 로 되돌림
+     변경 이유 : 작업 디렉터리 inode 참조를 남기면 디렉터리 삭제 판정 (open_cnt) 과 블록 회수가 틀어짐
+     영향 범위 : 모든 프로세스 종료, Cwd 가 NULL 이면 lock 을 건드리지 않음 */
+  if (cur->Cwd != NULL)
+    {
+      lock_acquire (&Filesys_lock);
+      dir_close (cur->Cwd);
+      cur->Cwd = NULL;
+      lock_release (&Filesys_lock);
     }
 
   /* Destroy the current process's page directory and switch back

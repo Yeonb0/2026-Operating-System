@@ -98,4 +98,17 @@ int mmap (int fd, void *addr);
 void munmap (int mapid);
 #endif
 
+/* [4-2-1] 신규 선언 chdir · mkdir · readdir · isdir · inumber
+   목적 : 디렉터리 시스템 콜 구현을 switch 분기에서 호출하기 위한 선언
+   입력 : dir - 경로 문자열, fd - 파일 디스크립터, name - 이름을 받을 사용자 버퍼
+   출력 : chdir · mkdir · readdir · isdir 는 성공 여부, inumber 는 inode 번호 (실패 -1)
+   참고 : 조교 슬라이드 6 · 12 - 13, Pintos manual 5.3.3
+   주의 : readdir 의 name 은 char * 로 선언, 사용자 쪽 READDIR_MAX_LEN 과 커널 NAME_MAX 는 모두 14
+          lib/user/syscall.h 는 커널에 포함하지 않음 ([1-1-8]) */
+bool chdir (const char *dir);
+bool mkdir (const char *dir);
+bool readdir (int fd, char *name);
+bool isdir (int fd);
+int inumber (int fd);
+
 #endif /* userprog/syscall.h */
